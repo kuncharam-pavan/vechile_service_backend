@@ -1,0 +1,817 @@
+generator client {
+  provider = "prisma-client-js"
+  // No native query engine (.dll.node): queries run through the `pg` driver via
+  // @prisma/adapter-pg. Windows locks a loaded native engine, so `prisma generate`
+  // used to fail with EPERM while the API was running; this client has nothing to lock.
+  // Every PrismaClient must therefore be created with an adapter (see PrismaService).
+  engineType = "client"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────── enums
+
+enum UserRole {
+  ADMIN
+  SERVICE_ADVISOR
+  MECHANIC
+  ACCOUNTANT
+}
+
+// Job card lifecycle:
+// PENDING (checked in) → INSPECTION → AWAITING_APPROVAL → APPROVED → IN_PROGRESS
+// → QUALITY_CHECK → COMPLETED → READY_FOR_DELIVERY → DELIVERED
+enum ServiceStatus {
+  PENDING
+  INSPECTION
+  AWAITING_APPROVAL
+  APPROVED
+  IN_PROGRESS
+  ON_HOLD
+  QUALITY_CHECK
+  COMPLETED
+  READY_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+}
+
+enum PartMovementType {
+  PURCHASE
+  SERVICE_USAGE
+  RETURN
+  ADJUSTMENT
+}
+
+enum InvoiceStatus {
+  DRAFT
+  ISSUED
+  PARTIALLY_PAID
+  PAID
+  CANCELLED
+}
+
+enum PaymentMethod {
+  CASH
+  UPI
+  CARD
+  BANK_TRANSFER
+  OTHER
+}
+
+enum PaymentStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  REFUNDED
+}
+
+enum ReminderStatus {
+  PENDING
+  SENT
+  COMPLETED
+  CANCELLED
+}
+
+enum VehicleType {
+  CAR
+  BIKE
+  SCOOTER
+  SUV
+  VAN
+  TRUCK
+  OTHER
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CHECKED_IN
+  CANCELLED
+  NO_SHOW
+}
+
+enum EstimateStatus {
+  DRAFT
+  SENT
+  APPROVED
+  REJECTED
+  SUPERSEDED
+}
+
+enum LineItemType {
+  LABOUR
+  PART
+  PACKAGE
+  OTHER
+}
+
+enum LabourRateType {
+  FLAT
+  HOURLY
+}
+
+enum DiscountType {
+  PERCENT
+  FLAT
+}
+
+enum PurchaseStatus {
+  DRAFT
+  ORDERED
+  RECEIVED
+  CANCELLED
+}
+
+enum NotificationChannel {
+  EMAIL
+  SMS
+  WHATSAPP
+  IN_APP
+}
+
+enum NotificationStatus {
+  QUEUED
+  SENT
+  FAILED
+}
+
+enum ApprovalChannel {
+  IN_PERSON
+  PHONE
+  SMS
+  EMAIL
+  WHATSAPP
+}
+
+enum InspectionCondition {
+  GOOD
+  ATTENTION
+  CRITICAL
+  NOT_APPLICABLE
+}
+
+// ─────────────────────────────────────────────────────────────── people
+
+model User {
+  id           String    @id @default(uuid()) @db.Uuid
+  name         String
+  email        String    @unique
+  phone        String?
+  passwordHash String
+  role         UserRole  @default(SERVICE_ADVISOR)
+  isActive     Boolean   @default(true)
+  // Incremented on logout / password change / deactivation: every JWT carries
+  // the version it was issued with, so bumping it revokes outstanding tokens.
+  tokenVersion Int       @default(0)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  mechanic     Mechanic?
+  activities   ActivityLog[]
+  inspections  VehicleInspection[]
+  stockMoves   StockMovement[]
+  resetTokens  PasswordResetToken[]
+}
+
+// Single-use, short-lived password reset tokens. Only a SHA-256 hash of the
+// token is stored, so a database leak cannot be used to reset passwords.
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Customer {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  email     String
+  phone     String   @unique
+  address   String?
+  city      String?
+  notes     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  vehicles      Vehicle[]
+  bookings      Booking[]
+  notifications Notification[]
+  feedback      Feedback[]
+
+  @@index([name])
+  @@index([email])
+}
+
+model Vehicle {
+  id                 String      @id @default(uuid()) @db.Uuid
+  registrationNumber String      @unique
+  type               VehicleType @default(CAR)
+  brand              String
+  model              String
+  variant            String?
+  manufacturingYear  Int?
+  color              String?
+  fuelType           String?
+  transmission       String?
+  currentMileage     Int?
+  vin                String?     @unique
+  engineNumber       String?
+  registrationDate   DateTime?
+  insuranceProvider  String?
+  insuranceExpiry    DateTime?
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  customerId    String   @db.Uuid
+  customer      Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  serviceOrders ServiceOrder[]
+  reminders     ServiceReminder[]
+  bookings      Booking[]
+  notifications Notification[]
+
+  @@index([customerId])
+  @@index([brand])
+}
+
+model Mechanic {
+  id             String    @id @default(uuid()) @db.Uuid
+  name           String
+  phone          String    @unique
+  email          String?
+  specialization String?
+  skillLevel     String?
+  hourlyRate     Decimal   @default(0) @db.Decimal(10, 2)
+  joinedAt       DateTime?
+  isAvailable    Boolean   @default(true)
+  isActive       Boolean   @default(true)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  userId String? @unique @db.Uuid
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  serviceOrders ServiceOrder[]
+  labourLines   JobLabour[]
+}
+
+// ─────────────────────────────────────────────────────────────── catalogue
+
+model ServiceCategory {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @unique
+  description String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  packages    ServicePackage[]
+  labourRates LabourRate[]
+}
+
+model ServicePackage {
+  id                String   @id @default(uuid()) @db.Uuid
+  code              String   @unique
+  name              String
+  description       String?
+  inclusions        String[] @default([])
+  labourCharge      Decimal  @db.Decimal(12, 2)
+  estimatedMinutes  Int      @default(60)
+  recommendedEveryKm Int?
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  categoryId String          @db.Uuid
+  category   ServiceCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+
+  bookings Booking[]
+
+  @@index([categoryId])
+}
+
+model LabourRate {
+  id          String         @id @default(uuid()) @db.Uuid
+  code        String         @unique
+  name        String
+  description String?
+  rateType    LabourRateType @default(FLAT)
+  amount      Decimal        @db.Decimal(12, 2)
+  isActive    Boolean        @default(true)
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  categoryId String?          @db.Uuid
+  category   ServiceCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+
+  labourLines JobLabour[]
+}
+
+// ─────────────────────────────────────────────────────────────── bookings & job cards
+
+model Booking {
+  id            String        @id @default(uuid()) @db.Uuid
+  bookingNumber String        @unique
+  scheduledAt   DateTime
+  complaint     String
+  notes         String?
+  status        BookingStatus @default(PENDING)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  customerId String   @db.Uuid
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  vehicleId String  @db.Uuid
+  vehicle   Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Restrict)
+
+  servicePackageId String?         @db.Uuid
+  servicePackage   ServicePackage? @relation(fields: [servicePackageId], references: [id], onDelete: SetNull)
+
+  serviceOrderId String?       @unique @db.Uuid
+  serviceOrder   ServiceOrder? @relation(fields: [serviceOrderId], references: [id], onDelete: SetNull)
+
+  @@index([scheduledAt])
+  @@index([status])
+  @@index([vehicleId])
+}
+
+model ServiceOrder {
+  id                 String        @id @default(uuid()) @db.Uuid
+  orderNumber        String        @unique @default(cuid())
+  complaint          String
+  diagnosis          String?
+  workDescription    String?
+  status             ServiceStatus @default(PENDING)
+  priority           String        @default("NORMAL")
+  odometerReading    Int?
+  fuelLevel          String?
+  laborCost          Decimal       @default(0) @db.Decimal(12, 2)
+  estimatedCost      Decimal?      @db.Decimal(12, 2)
+  promisedAt         DateTime?
+  startedAt          DateTime?
+  actualCompletionAt DateTime?
+  qcPassed           Boolean?
+  qcNotes            String?
+  qcAt               DateTime?
+  deliveredAt        DateTime?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  vehicleId String  @db.Uuid
+  vehicle   Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Restrict)
+
+  mechanicId String?   @db.Uuid
+  mechanic   Mechanic? @relation(fields: [mechanicId], references: [id], onDelete: SetNull)
+
+  partUsages    PartUsage[]
+  labourLines   JobLabour[]
+  invoice       Invoice?
+  reminders     ServiceReminder[]
+  booking       Booking?
+  inspection    VehicleInspection?
+  estimates     Estimate[]
+  statusHistory ServiceStatusHistory[]
+  notifications Notification[]
+  feedback      Feedback?
+
+  @@index([vehicleId])
+  @@index([mechanicId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model ServiceStatusHistory {
+  id         String         @id @default(uuid()) @db.Uuid
+  fromStatus ServiceStatus?
+  toStatus   ServiceStatus
+  note       String?
+  changedBy  String?
+  createdAt  DateTime       @default(now())
+
+  serviceOrderId String       @db.Uuid
+  serviceOrder   ServiceOrder @relation(fields: [serviceOrderId], references: [id], onDelete: Cascade)
+
+  @@index([serviceOrderId, createdAt])
+}
+
+model VehicleInspection {
+  id                String   @id @default(uuid()) @db.Uuid
+  // [{ item: string, area: string, condition: InspectionCondition, notes?: string }]
+  checklist         Json
+  odometerReading   Int?
+  fuelLevel         String?
+  exteriorNotes     String?
+  interiorNotes     String?
+  recommendations   String?
+  overallCondition  InspectionCondition @default(GOOD)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  serviceOrderId String       @unique @db.Uuid
+  serviceOrder   ServiceOrder @relation(fields: [serviceOrderId], references: [id], onDelete: Restrict)
+
+  inspectedById String? @db.Uuid
+  inspectedBy   User?   @relation(fields: [inspectedById], references: [id], onDelete: SetNull)
+}
+
+model JobLabour {
+  id          String   @id @default(uuid()) @db.Uuid
+  description String
+  hours       Decimal  @default(1) @db.Decimal(6, 2)
+  rate        Decimal  @db.Decimal(12, 2)
+  amount      Decimal  @db.Decimal(12, 2)
+  createdAt   DateTime @default(now())
+
+  serviceOrderId String       @db.Uuid
+  serviceOrder   ServiceOrder @relation(fields: [serviceOrderId], references: [id], onDelete: Restrict)
+
+  labourRateId String?     @db.Uuid
+  labourRate   LabourRate? @relation(fields: [labourRateId], references: [id], onDelete: SetNull)
+
+  mechanicId String?   @db.Uuid
+  mechanic   Mechanic? @relation(fields: [mechanicId], references: [id], onDelete: SetNull)
+
+  @@index([serviceOrderId])
+}
+
+model Estimate {
+  id              String          @id @default(uuid()) @db.Uuid
+  estimateNumber  String          @unique
+  status          EstimateStatus  @default(DRAFT)
+  subtotal        Decimal         @default(0) @db.Decimal(12, 2)
+  discount        Decimal         @default(0) @db.Decimal(12, 2)
+  taxRate         Decimal         @default(0) @db.Decimal(5, 2)
+  taxAmount       Decimal         @default(0) @db.Decimal(12, 2)
+  totalAmount     Decimal         @default(0) @db.Decimal(12, 2)
+  validUntil      DateTime?
+  notes           String?
+  sentAt          DateTime?
+  respondedAt     DateTime?
+  approvalChannel ApprovalChannel?
+  approvedByName  String?
+  responseNote    String?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  serviceOrderId String       @db.Uuid
+  serviceOrder   ServiceOrder @relation(fields: [serviceOrderId], references: [id], onDelete: Restrict)
+
+  items EstimateItem[]
+
+  @@index([serviceOrderId])
+  @@index([status])
+}
+
+model EstimateItem {
+  id          String       @id @default(uuid()) @db.Uuid
+  type        LineItemType
+  description String
+  quantity    Decimal      @default(1) @db.Decimal(10, 2)
+  unitPrice   Decimal      @db.Decimal(12, 2)
+  amount      Decimal      @db.Decimal(12, 2)
+
+  partId       String? @db.Uuid
+  labourRateId String? @db.Uuid
+  packageId    String? @db.Uuid
+
+  estimateId String   @db.Uuid
+  estimate   Estimate @relation(fields: [estimateId], references: [id], onDelete: Cascade)
+
+  @@index([estimateId])
+}
+
+// ─────────────────────────────────────────────────────────────── inventory
+
+model Supplier {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String   @unique
+  contactPerson String?
+  phone         String?
+  email         String?
+  address       String?
+  gstNumber     String?
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  parts     Part[]
+  purchases PurchaseOrder[]
+}
+
+model Part {
+  id              String   @id @default(uuid()) @db.Uuid
+  partName        String
+  partCode        String   @unique
+  partDescription String?
+  category        String?
+  brand           String?
+  partPrice       Decimal  @db.Decimal(12, 2)
+  costPrice       Decimal  @default(0) @db.Decimal(12, 2)
+  availableStock  Int      @default(0)
+  minimumStock    Int      @default(5)
+  location        String?
+  isAvailable     Boolean  @default(true)
+  createdDate     DateTime @default(now())
+  updatedDate     DateTime @updatedAt
+
+  supplierId String?   @db.Uuid
+  supplier   Supplier? @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+
+  partUsages    PartUsage[]
+  movements     StockMovement[]
+  purchaseItems PurchaseItem[]
+
+  @@index([partName])
+  @@index([availableStock])
+}
+
+model PartUsage {
+  id        String   @id @default(uuid()) @db.Uuid
+  quantity  Int
+  unitPrice Decimal  @db.Decimal(12, 2)
+  createdAt DateTime @default(now())
+
+  serviceOrderId String       @db.Uuid
+  serviceOrder   ServiceOrder @relation(fields: [serviceOrderId], references: [id], onDelete: Restrict)
+
+  partId String @db.Uuid
+  part   Part   @relation(fields: [partId], references: [id], onDelete: Restrict)
+
+  @@unique([serviceOrderId, partId])
+  @@index([partId])
+}
+
+model StockMovement {
+  id        String           @id @default(uuid()) @db.Uuid
+  type      PartMovementType
+  // Signed: positive adds stock, negative removes it.
+  quantity  Int
+  balance   Int
+  reference String?
+  note      String?
+  createdAt DateTime         @default(now())
+
+  partId String @db.Uuid
+  part   Part   @relation(fields: [partId], references: [id], onDelete: Cascade)
+
+  createdById String? @db.Uuid
+  createdBy   User?   @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([partId, createdAt])
+}
+
+model PurchaseOrder {
+  id          String         @id @default(uuid()) @db.Uuid
+  poNumber    String         @unique
+  status      PurchaseStatus @default(DRAFT)
+  orderDate   DateTime       @default(now())
+  expectedAt  DateTime?
+  receivedAt  DateTime?
+  totalAmount Decimal        @default(0) @db.Decimal(12, 2)
+  notes       String?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  supplierId String   @db.Uuid
+  supplier   Supplier @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+
+  items PurchaseItem[]
+
+  @@index([supplierId])
+  @@index([status])
+}
+
+model PurchaseItem {
+  id       String  @id @default(uuid()) @db.Uuid
+  quantity Int
+  unitCost Decimal @db.Decimal(12, 2)
+  amount   Decimal @db.Decimal(12, 2)
+
+  purchaseOrderId String        @db.Uuid
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+
+  partId String @db.Uuid
+  part   Part   @relation(fields: [partId], references: [id], onDelete: Restrict)
+
+  @@unique([purchaseOrderId, partId])
+}
+
+// ─────────────────────────────────────────────────────────────── billing
+
+model TaxRate {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @unique
+  rate      Decimal  @db.Decimal(5, 2)
+  isDefault Boolean  @default(false)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Discount {
+  id          String       @id @default(uuid()) @db.Uuid
+  code        String       @unique
+  name        String
+  type        DiscountType @default(PERCENT)
+  value       Decimal      @db.Decimal(12, 2)
+  maxDiscount Decimal?     @db.Decimal(12, 2)
+  validFrom   DateTime?
+  validTo     DateTime?
+  usageLimit  Int?
+  usedCount   Int          @default(0)
+  isActive    Boolean      @default(true)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  invoices Invoice[]
+}
+
+model Invoice {
+  id            String        @id @default(uuid()) @db.Uuid
+  invoiceNumber String        @unique @default(cuid())
+  status        InvoiceStatus @default(DRAFT)
+  labourTotal   Decimal       @default(0) @db.Decimal(12, 2)
+  partsTotal    Decimal       @default(0) @db.Decimal(12, 2)
+  subtotal      Decimal       @db.Decimal(12, 2)
+  discount      Decimal       @default(0) @db.Decimal(12, 2)
+  taxRate       Decimal       @default(0) @db.Decimal(5, 2)
+  taxAmount     Decimal       @default(0) @db.Decimal(12, 2)
+  totalAmount   Decimal       @db.Decimal(12, 2)
+  amountPaid    Decimal       @default(0) @db.Decimal(12, 2)
+  issuedAt      DateTime?
+  dueAt         DateTime?
+  notes         String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  serviceOrderId String       @unique @db.Uuid
+  serviceOrder   ServiceOrder @relation(fields: [serviceOrderId], references: [id], onDelete: Restrict)
+
+  discountId String?   @db.Uuid
+  discountRef Discount? @relation(fields: [discountId], references: [id], onDelete: SetNull)
+
+  items    InvoiceItem[]
+  payments Payment[]
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model InvoiceItem {
+  id          String       @id @default(uuid()) @db.Uuid
+  type        LineItemType
+  description String
+  quantity    Decimal      @db.Decimal(10, 2)
+  unitPrice   Decimal      @db.Decimal(12, 2)
+  amount      Decimal      @db.Decimal(12, 2)
+
+  invoiceId String  @db.Uuid
+  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([invoiceId])
+}
+
+model Payment {
+  id             String        @id @default(uuid()) @db.Uuid
+  paymentNumber  String?       @unique
+  amount         Decimal       @db.Decimal(12, 2)
+  refundedAmount Decimal       @default(0) @db.Decimal(12, 2)
+  method         PaymentMethod
+  status         PaymentStatus @default(PENDING)
+  transactionId  String?       @unique
+  // Client-generated key: retrying the same submission never records a second payment.
+  idempotencyKey String?       @unique
+  paidAt         DateTime?
+  notes          String?
+  receivedBy     String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  invoiceId String  @db.Uuid
+  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+
+  refunds Refund[]
+
+  @@index([invoiceId])
+  @@index([status])
+  @@index([paidAt])
+}
+
+model Refund {
+  id          String   @id @default(uuid()) @db.Uuid
+  amount      Decimal  @db.Decimal(12, 2)
+  reason      String
+  processedBy String?
+  createdAt   DateTime @default(now())
+
+  paymentId String  @db.Uuid
+  payment   Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@index([paymentId])
+}
+
+// ─────────────────────────────────────────────────────────────── customer engagement
+
+model ServiceReminder {
+  id                 String         @id @default(uuid()) @db.Uuid
+  reminderMessage    String
+  reminderDate       DateTime?
+  reminderMileage    Int?
+  reminderStatus     ReminderStatus @default(PENDING)
+  notificationSentAt DateTime?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  vehicleId String  @db.Uuid
+  vehicle   Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Restrict)
+
+  relatedServiceOrderId String?       @db.Uuid
+  relatedServiceOrder   ServiceOrder? @relation(fields: [relatedServiceOrderId], references: [id], onDelete: SetNull)
+
+  @@index([vehicleId])
+  @@index([reminderStatus, reminderDate])
+}
+
+model Notification {
+  id        String              @id @default(uuid()) @db.Uuid
+  channel   NotificationChannel @default(SMS)
+  type      String
+  subject   String?
+  message   String
+  recipient String
+  status    NotificationStatus  @default(QUEUED)
+  error     String?
+  sentAt    DateTime?
+  createdAt DateTime            @default(now())
+
+  customerId String   @db.Uuid
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  vehicleId String?  @db.Uuid
+  vehicle   Vehicle? @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+
+  serviceOrderId String?       @db.Uuid
+  serviceOrder   ServiceOrder? @relation(fields: [serviceOrderId], references: [id], onDelete: SetNull)
+
+  @@index([customerId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model Feedback {
+  id          String    @id @default(uuid()) @db.Uuid
+  rating      Int
+  comment     String?
+  response    String?
+  respondedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  serviceOrderId String       @unique @db.Uuid
+  serviceOrder   ServiceOrder @relation(fields: [serviceOrderId], references: [id], onDelete: Restrict)
+
+  customerId String   @db.Uuid
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  @@index([rating])
+}
+
+// ─────────────────────────────────────────────────────────────── system
+
+model ActivityLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  action    String
+  entity    String
+  entityId  String?
+  summary   String
+  createdAt DateTime @default(now())
+
+  userId String? @db.Uuid
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([entity, entityId])
+}
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+// Atomic counters for human-readable document numbers (JC-2026-00001, INV-...).
+model Counter {
+  key   String @id
+  value Int    @default(0)
+}
